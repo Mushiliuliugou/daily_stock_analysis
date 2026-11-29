@@ -86,7 +86,7 @@ def test_backend_build_collects_and_probes_miniracer(filename: str) -> None:
         assert "'orjson', 'py_mini_racer'" in script
         assert "-WindowStyle Hidden" in script
     else:
-        assert "futu orjson py_mini_racer; do" in script
+        assert "futu orjson py_mini_racer litellm; do" in script
 
 
 @pytest.mark.parametrize("filename", ["build-backend.ps1", "build-backend-macos.sh"])
@@ -128,7 +128,7 @@ def _run_packaged_probe(monkeypatch, module, probe_name="py_mini_racer") -> None
     monkeypatch.setattr(importlib, "import_module", lambda name: module)
     exec(
         compile(ast.Module(body=[probe], type_ignores=[]), "main.py", "exec"),
-        {"_packaged_import_probe": probe_name},
+        {"_packaged_import_probe": probe_name, "os": os},
     )
 
 
@@ -489,3 +489,28 @@ def test_macos_pyinstaller_command_preserves_real_bash_argv() -> None:
     assert not any("（" in arg or "）" in arg for arg in argv)
     data_paths = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--add-data"]
     assert "src/services/screening/strategies:src/services/screening/strategies" in data_paths
+
+
+@pytest.mark.parametrize("name", ["build-backend-macos.sh", "build-backend.ps1"])
+def test_packaged_litellm_is_collected_and_public_api_is_probed(name):
+    script = _read_text(REPO_ROOT / "scripts" / name)
+    assert '"litellm"' in script
+    assert '"litellm.router"' in script
+    main_py = _read_text(REPO_ROOT / "main.py")
+    assert 'probe_module.Router(model_list=[])' in main_py
+
+
+@pytest.mark.parametrize("module", [SimpleNamespace(), SimpleNamespace(Router=lambda **kw: None)])
+def test_packaged_litellm_probe_rejects_namespace_or_incomplete_api(monkeypatch, module):
+    with pytest.raises(SystemExit) as exc:
+        _run_packaged_probe(monkeypatch, module, probe_name="litellm")
+    assert exc.value.code == 1
+
+
+def test_packaged_litellm_probe_constructs_router_without_network(monkeypatch):
+    calls = []
+    module = SimpleNamespace(Router=lambda **kw: calls.append(kw), completion=lambda: None)
+    with pytest.raises(SystemExit) as exc:
+        _run_packaged_probe(monkeypatch, module, probe_name="litellm")
+    assert exc.value.code == 0
+    assert calls == [{"model_list": []}]

@@ -51,6 +51,8 @@ if _packaged_import_probe:
     import sys
 
     try:
+        if _packaged_import_probe == "litellm":
+            os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         probe_module = importlib.import_module(_packaged_import_probe)
         if _packaged_import_probe == "py_mini_racer":
             # Importing the Python wrapper does not load V8 or its data files.
@@ -63,6 +65,11 @@ if _packaged_import_probe:
                 close = getattr(engine, "close", None)
                 if callable(close):
                     close()
+        elif _packaged_import_probe == "litellm":
+            # Import-only probes accept a namespace package missing its public API.
+            if not callable(getattr(probe_module, "Router", None)) or not callable(getattr(probe_module, "completion", None)):
+                raise RuntimeError("LiteLLM Router/completion API is missing")
+            probe_module.Router(model_list=[])
         elif _packaged_import_probe == "src.agent.factory":
             # Build the agent tool registry so tool modules that read package
             # data at import time (e.g. the FXMacroData operation catalogue)
@@ -1489,6 +1496,10 @@ def start_api_server(host: str, port: int, config: Config) -> None:
 
     probe = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     try:
+        # Match uvicorn's reuse policy so recently closed connections do not
+        # make a free listening port appear busy after a quick desktop restart.
+        if os.name != "nt":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind((host, port))
     except OSError as exc:
         raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from exc

@@ -90,6 +90,8 @@ if (Test-Path 'build\stock_analysis') {
 }
 
 $hiddenImports = @(
+  "litellm",
+  "litellm.router",
   'multipart',
   'multipart.multipart',
   'json_repair',
@@ -178,7 +180,7 @@ if (-not (Test-Path $packagedEntry)) {
 }
 $previousProbe = $env:DSA_PACKAGED_IMPORT_PROBE
 try {
-  foreach ($module in @('src.services.screening.pipeline', 'futu', 'orjson', 'py_mini_racer', 'src.agent.factory', 'fin_primitives')) {
+  foreach ($module in @('src.services.screening.pipeline', 'futu', 'orjson', 'py_mini_racer', 'litellm', 'src.agent.factory', 'fin_primitives')) {
     $env:DSA_PACKAGED_IMPORT_PROBE = $module
     $probeProcess = Start-Process -FilePath $packagedEntry -Wait -PassThru -WindowStyle Hidden
     if ($probeProcess.ExitCode -ne 0) {

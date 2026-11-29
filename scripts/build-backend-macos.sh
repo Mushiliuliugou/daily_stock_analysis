@@ -73,6 +73,8 @@ if [[ -d "${ROOT_DIR}/build/stock_analysis" ]]; then
 fi
 
 hidden_imports=(
+  "litellm"
+  "litellm.router"
   "multipart"
   "multipart.multipart"
   "json_repair"
@@ -158,7 +160,7 @@ if ! "${packaged_entry}" --help >/tmp/dsa-packaged-help.log 2>&1; then
   exit 1
 fi
 
-for module in src.services.screening.pipeline futu orjson py_mini_racer; do
+for module in src.services.screening.pipeline futu orjson py_mini_racer litellm; do
   if DSA_PACKAGED_IMPORT_PROBE="${module}" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
     cat /tmp/dsa-packaged-import.log
   else

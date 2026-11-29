@@ -363,3 +363,9 @@ Windows 分发现在有两种方式：
 1. 解压文件夹
 2. 编辑 `.env` 配置 API Key 和股票列表
 3. 双击 `Daily Stock Analysis.exe` 启动
+
+### LiteLLM 路由缺失与快速重开
+
+LiteLLM 由运行时按需导入；PyInstaller 只收集其 package data 时，可能生成能启动 UI、却缺少 `Router` 的命名空间包。Windows/macOS 构建必须同时收集 `litellm`、`litellm.router`，并在冻结产物中检查 `Router`、`completion` 且实际构造空路由；无需密钥或网络。这不能替代安装后的真实模型调用验收。
+
+POSIX 后端启动前的端口探测使用与 Uvicorn 一致的 `SO_REUSEADDR`，避免快速退出重开时把仅有旧连接 `TIME_WAIT` 的端口误判为正在监听。真实监听冲突仍应由服务启动检查报错；Windows 不启用该复用选项。排查启动故障时应同时查看桌面日志与此前一次分析的错误，不能只根据加载页的通用提示判断为密钥问题。
