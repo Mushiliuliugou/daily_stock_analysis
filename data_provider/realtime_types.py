@@ -105,6 +105,7 @@ class RealtimeSource(Enum):
     STOOQ = "stooq"                 # Stooq 美股兜底
     LONGBRIDGE = "longbridge"       # 长桥（美股/港股兜底）
     FUTU = "futu"                   # 富途 OpenD（港股）
+    DAILY_BAR = "daily_bar"         # Latest completed historical session, not a live quote
     FALLBACK = "fallback"           # 降级兜底
 
 
@@ -134,6 +135,8 @@ class UnifiedRealtimeQuote:
     data_quality: Optional[str] = None           # ok/partial/unavailable
     missing_fields: Optional[list[str]] = None   # provider 缺失的关键字段
     
+    field_provenance: Optional[dict] = None
+
     # === 核心价格数据（几乎所有源都有）===
     price: Optional[float] = None           # 最新价
     change_pct: Optional[float] = None      # 涨跌幅(%)
@@ -163,6 +166,8 @@ class UnifiedRealtimeQuote:
     high_52w: Optional[float] = None        # 52周最高
     low_52w: Optional[float] = None         # 52周最低
     
+    quote_type: Optional[str] = None       # Provider instrument type (EQUITY/ETF), never inferred from name
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典（过滤 None 值）"""
         result = {
@@ -172,8 +177,8 @@ class UnifiedRealtimeQuote:
         }
         # 只添加非 None 的字段
         optional_fields = [
-            'fetched_at', 'provider_timestamp', 'quote_date', 'is_stale', 'stale_seconds',
-            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields',
+            'field_provenance', 'fetched_at', 'provider_timestamp', 'quote_date', 'is_stale', 'stale_seconds',
+            'fallback_from', 'market', 'currency', 'quote_type', 'data_quality', 'missing_fields',
             'price', 'change_pct', 'change_amount', 'volume', 'amount',
             'volume_ratio', 'turnover_rate', 'amplitude',
             'open_price', 'high', 'low', 'pre_close',

@@ -527,6 +527,15 @@ def get_chat_stock_lookup() -> dict:
                 continue
             identity = (code, name, "index" if row[7] == "index" else "stock")
             aliases = [alias for alias in row[5] if isinstance(alias, str)]
+            # HK security suffixes describe share classes, not the company name.
+            # Keep collisions in the name map so ambiguity still requires a code.
+            if str(row[6]).upper() == "HK":
+                company_name = re.sub(r"-(?:SW|SS|W|S|B|R)$", "", name, flags=re.IGNORECASE)
+                if company_name != name and company_name:
+                    aliases.append(company_name)
+                if company_name.endswith("汽车") and len(company_name) > 2:
+                    short_name = company_name[:-2]
+                    aliases.extend([short_name + "港股", "港股" + short_name])
             # Search aliases are not universally name aliases. Code-shaped
             # aliases must not introduce a second name-confirmation route.
             for label in [name] + [alias for alias in aliases if not is_code_like(alias)

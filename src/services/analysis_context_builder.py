@@ -85,10 +85,22 @@ class AnalysisContextBuilder:
 
         blocks: Dict[str, AnalysisContextBlock] = {}
         data_quality_warnings: List[str] = []
+        if (artifacts.phase or {}).get("quote_selection", {}).get("block_price_levels"):
+            data_quality_warnings.append("quote_date_unverified_or_stale")
 
         blocks["quote"] = _build_quote_block(artifacts)
         blocks["daily_bars"] = _build_daily_bars_block(artifacts)
         technical_block, technical_warnings = _build_technical_block(artifacts)
+        # Technical indicators and daily bars inherit the age of their input session.
+        expected_day = str((artifacts.phase or {}).get("effective_daily_bar_date") or "")[:10]
+        actual_day = str((artifacts.enhanced_context.get("today") or {}).get("date") or "")[:10]
+        if expected_day and actual_day and actual_day < expected_day:
+            blocks["daily_bars"].status = ContextFieldStatus.STALE
+            blocks["daily_bars"].warnings.append("daily_history_stale")
+            if technical_block.status != ContextFieldStatus.MISSING:
+                technical_block.status = ContextFieldStatus.STALE
+                technical_block.warnings.append("technical_daily_history_stale")
+            data_quality_warnings.append("daily_history_stale")
         blocks["technical"] = technical_block
         data_quality_warnings.extend(technical_warnings)
         blocks["chip"] = _build_chip_block(artifacts)
@@ -130,8 +142,14 @@ def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextB
         )
 
     source = _source_text(quote.get("source"))
+    if source == "daily_bar":
+        selection = (artifacts.phase or {}).get("quote_selection", {})
+        source = f"{selection.get('daily_source') or 'daily_bar'} (daily_close:{quote.get('quote_date') or 'unknown'})"
     status = ContextFieldStatus.AVAILABLE
     warnings: List[str] = []
+    selection = (artifacts.phase or {}).get("quote_selection", {})
+    if selection.get("block_price_levels"):
+        warnings.append("quote_date_unverified_or_stale")
     fallback_from = _metadata_value(
         quote,
         "fallback_from",
@@ -338,13 +356,16 @@ def _build_chip_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextBl
         )
 
     source = _source_text(chip.get("source"))
+    recovered = bool(source and source.endswith(":same_session_cache"))
+    chip_status = ContextFieldStatus.FALLBACK if recovered else ContextFieldStatus.AVAILABLE
     return AnalysisContextBlock(
-        status=ContextFieldStatus.AVAILABLE,
+        status=chip_status,
         items={
             key: AnalysisContextItem(
-                status=ContextFieldStatus.AVAILABLE,
+                status=chip_status,
                 value=value,
                 source=source,
+                missing_reason="same_session_chip_cache" if recovered and key == "date" else None,
             )
             for key, value in chip.items()
             if value is not None
@@ -368,6 +389,18 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
         )
 
     raw_status = str(context.get("status") or "").strip().lower()
+    payload_present = any(
+        isinstance(context.get(key), dict)
+        and isinstance(context[key].get("data"), dict)
+        and any(value is not None and value != "" for value in context[key]["data"].values())
+        for key in ("valuation", "growth", "earnings", "institution", "capital_flow", "boards")
+    )
+    has_structured_modules = any(
+        isinstance(context.get(key), dict) and "data" in context[key]
+        for key in ("valuation", "growth", "earnings")
+    )
+    if has_structured_modules and not payload_present and context.get("errors"):
+        raw_status = "failed"
     status = _fundamental_status(raw_status)
     missing_reason = (
         _FUNDAMENTAL_FAILED_REASON
@@ -377,10 +410,17 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
     coverage = context.get("coverage") if isinstance(context.get("coverage"), dict) else {}
     source_chain = context.get("source_chain") if isinstance(context.get("source_chain"), list) else []
     source = _source_from_chain(source_chain)
+    for module in ("earnings", "growth", "valuation"):
+        block = context.get(module)
+        if isinstance(block, dict) and isinstance(block.get("data"), dict) and any(value is not None for value in block["data"].values()):
+            source = _source_from_chain(block.get("source_chain") or []) or source
+            break
     metadata = {
         "status": raw_status or None,
         "coverage": coverage,
         "source_chain": source_chain,
+        "official_report": context.get("official_report"),
+        "financial_coverage": context.get("financial_coverage"),
     }
     metadata = {key: value for key, value in metadata.items() if value not in (None, {}, [])}
 
@@ -515,6 +555,8 @@ def _build_data_quality(
         weighted_sum += score * weight
 
     overall_score = int(round(weighted_sum / 100))
+    if "quote_date_unverified_or_stale" in warnings:
+        overall_score = min(overall_score, 54)
     return DataQuality(
         overall_score=overall_score,
         level=_quality_level(overall_score),
@@ -631,6 +673,7 @@ def _quote_timestamp(
         quote,
         "provider_timestamp",
         "quote_timestamp",
+        "quote_date",
     ) or _metadata_iso_datetime_value(
         artifacts.metadata,
         "provider_timestamp",

@@ -175,6 +175,16 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
   const partialBarLabel = meta.marketPhaseSummary?.isPartialBar === true
     ? getPartialBarLabel(reportLanguage)
     : null;
+  const snapshot = details?.contextSnapshot;
+  const enhanced = snapshot?.enhancedContext ?? snapshot?.enhanced_context;
+  const realtime = enhanced && typeof enhanced === 'object'
+    ? (enhanced as Record<string, unknown>).realtime : undefined;
+  const quote = realtime && typeof realtime === 'object' ? realtime as Record<string, unknown> : {};
+  const quoteDate = quote.quoteDate ?? quote.quote_date;
+  const staleQuote = quote.isStale === true || quote.is_stale === true;
+  const quoteDateLabel = typeof quoteDate === 'string'
+    ? `${reportLanguage === 'en' ? 'Price date' : '行情日期'}：${quoteDate}${staleQuote ? (reportLanguage === 'en' ? ' (outdated)' : '（已过期）') : ''}`
+    : null;
   const relatedBoards = (Array.isArray(details?.belongBoards) ? details.belongBoards : [])
     .filter((board) => normalizeBoardName(board?.name).length > 0);
   const boardSignals = buildBoardSignalMaps(details);
@@ -273,6 +283,7 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
                   <span className="home-accent-chip px-2 py-0.5 font-mono text-xs">
                     {meta.stockCode}
                   </span>
+                  {quoteDateLabel && <Badge variant={staleQuote ? 'warning' : 'info'}>{quoteDateLabel}</Badge>}
                   {marketPhaseLabel ? (
                     <Badge variant="info" className="shrink-0 gap-1.5 shadow-none" aria-label={marketPhaseLabel}>
                       {marketPhaseLabel}

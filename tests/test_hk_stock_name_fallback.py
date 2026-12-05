@@ -14,9 +14,6 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 try:
     import json_repair  # noqa: F401
 except ImportError:
@@ -87,12 +84,11 @@ class TestHKRealtimeFallback(unittest.TestCase):
     """stock_hk_spot_em 失败时应 fallback 到 stock_hk_spot。"""
 
     def setUp(self):
-        self.fetcher = AkshareFetcher()
-        # These tests exercise the original all-market/Sina fallback after
-        # the new single-symbol endpoint has failed.
-        single_quote = patch.object(AkshareFetcher, "_get_hk_single_quote", return_value=None)
+        # These cases exercise legacy EM/Sina fallback after the new single-quote source fails.
+        single_quote = patch("data_provider.hk_quote.fetch_hk_quote", side_effect=RuntimeError("single quote unavailable"))
         single_quote.start()
         self.addCleanup(single_quote.stop)
+        self.fetcher = AkshareFetcher()
         akshare_fetcher_module._hk_realtime_cache.update({
             "data": None,
             "timestamp": 0,

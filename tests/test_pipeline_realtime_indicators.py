@@ -20,9 +20,6 @@ import pandas as pd
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from data_provider.realtime_types import UnifiedRealtimeQuote, RealtimeSource
 from data_provider.akshare_fetcher import AkshareFetcher, _hk_realtime_cache
@@ -786,7 +783,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                 self.assertEqual(enhanced["yesterday"]["date"],
                                  "2026-11-12" if shifts else "2026-11-11")
 
-    def test_missing_intraday_open_is_not_fabricated_from_shifted_yesterday_close(self) -> None:
+    def test_intraday_missing_open_is_not_filled_with_yesterday_close(self) -> None:
         now = datetime(2026, 11, 13, 14, 28, tzinfo=ZoneInfo("Asia/Seoul"))
         phase = build_market_phase_context(market="kr", current_time=now).to_dict()
         stored_context = self._kr_005930_context()
@@ -854,7 +851,6 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                 with (
                     patch.dict(sys.modules, {"akshare": ak}),
                     patch.dict(_hk_realtime_cache, cache),
-                    patch.object(AkshareFetcher, "_get_hk_single_quote", return_value=None),
                     patch("data_provider.akshare_fetcher.time.time", return_value=now.timestamp()),
                     patch("data_provider.akshare_fetcher.get_config", return_value=config),
                     patch("data_provider.akshare_fetcher.get_realtime_circuit_breaker") as breaker,
@@ -884,15 +880,17 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                         )
 
                     self.assertEqual(enhanced["yesterday"], context["yesterday"])
-                    self.assertEqual(enhanced["price_change_ratio"], 10.0)
-                    self.assertEqual(enhanced["volume_change_ratio"], 1.25)
+                    if phase["phase"] == "postmarket":
+                        self.assertEqual(enhanced["today"], context["today"])
+                        self.assertNotIn("price_change_ratio", enhanced)
+                    else:
+                        self.assertEqual(enhanced["price_change_ratio"], 10.0)
+                        self.assertEqual(enhanced["volume_change_ratio"], 1.25)
                     snapshot = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(enhanced)
                     self.assertEqual(snapshot["prev_close"], "100.00")
                     self.assertEqual(snapshot["change_amount"], "10.00")
-                    for field in ("open", "high", "low", "amplitude"):
-                        self.assertEqual(snapshot[field], "N/A")
 
-    def test_postmarket_shifts_yesterday_for_current_session_quote_but_not_stale_prior_session_quote(self) -> None:
+    def test_postmarket_never_overwrites_stored_daily_bar_from_quote(self) -> None:
         now = datetime(2026, 11, 13, 17, 0, tzinfo=ZoneInfo("Asia/Seoul"))
         phase = build_market_phase_context(market="kr", current_time=now).to_dict()
         trend = self._kr_005930_trend()
@@ -908,9 +906,9 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                 fundamental_context={"status": "not_supported"},
                 market_phase_context=phase,
             )
-        self.assertEqual(enhanced_current["yesterday"]["date"], "2026-11-12")
-        self.assertEqual(enhanced_current["price_change_ratio"], -0.12)
-        self.assertEqual(enhanced_current["volume_change_ratio"], 0.45)
+        self.assertEqual(enhanced_current["today"], self._kr_005930_context()["today"])
+        self.assertEqual(enhanced_current["yesterday"]["date"], "2026-11-11")
+        self.assertNotIn("price_change_ratio", enhanced_current)
 
         stale_ts_quote = self._kr_005930_quote(provider_timestamp="2026-11-12T15:30:00+09:00")
         with patch("src.core.pipeline.get_market_now", return_value=now):

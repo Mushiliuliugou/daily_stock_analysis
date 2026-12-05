@@ -137,6 +137,8 @@ class TencentFetcher(BaseFetcher):
 def _to_tencent_symbol(stock_code: str) -> str:
     raw_code = (stock_code or "").strip().upper()
     code = normalize_stock_code(stock_code)
+    if code.startswith("HK") and code[2:].isdigit() and len(code) == 7:
+        return "hk" + code[2:]
     if not code or not code.isdigit() or len(code) != 6:
         return ""
     if raw_code.startswith(("SH", "SS")) or raw_code.endswith((".SH", ".SS")):
@@ -251,7 +253,7 @@ def _lots_to_shares(volume: Any, symbol: str = "") -> Any:
         value = float(volume)
     except (TypeError, ValueError):
         return volume
-    return value if _is_star_market(symbol) else value * 100
+    return value if symbol.startswith("hk") or _is_star_market(symbol) else value * 100
 
 
 def _extract_kline_rows(payload: dict[str, Any], *, symbol: str) -> list[dict[str, Any]]:

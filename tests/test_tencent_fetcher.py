@@ -499,3 +499,20 @@ def test_tencent_fetcher_does_not_multiply_star_market_volume() -> None:
     # volume * close / amount should be ~1 when units are consistent.
     ratio = float(df.iloc[1]["volume"]) * float(df.iloc[1]["close"]) / float(df.iloc[1]["amount"])
     assert 0.99 < ratio < 1.01
+
+
+def test_hk_symbols_and_share_volume():
+    for code in ("HK02015", "02015.HK", "hk2015"):
+        assert _to_tencent_symbol(code) == "hk02015"
+    assert _lots_to_shares("15392800", "hk02015") == 15392800
+
+
+def test_hk_daily_routing_and_rows():
+    from data_provider.base import DataFetcherManager
+    from data_provider.tencent_fetcher import _extract_kline_rows
+    assert "hk" in DataFetcherManager._DAILY_MARKET_FETCHER_SUPPORT["TencentFetcher"]
+    rows = _extract_kline_rows({"data": {"hk02015": {"day": [
+        ["2026-12-03", "45.9", "44.88", "46.14", "44.64", "15392800"]
+    ]}}}, symbol="hk02015")
+    assert rows[0]["volume"] == 15392800
+    assert rows[0]["amount"] is None

@@ -285,6 +285,32 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
             "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
         }
 
+    if getattr(quote, 'market', None) == 'hk' and getattr(quote, 'quote_date', None):
+        try:
+            from src.services.history_loader import load_history_df
+            import pandas as pd
+            df, history_source = load_history_df(stock_code, days=75)
+            if df is not None and not df.empty:
+                history = df.copy()
+                history['date'] = pd.to_datetime(history['date']).dt.strftime('%Y-%m-%d')
+                history = history[history['date'] < quote.quote_date].sort_values('date').drop_duplicates('date')
+                if len(history) >= 60 and quote.price is not None:
+                    baseline = history.iloc[-60]
+                    close = float(baseline['close'])
+                    import math
+                    if math.isfinite(close) and close > 0 and math.isfinite(quote.price):
+                        quote.change_60d = (quote.price / close - 1) * 100
+                        quote.field_provenance = dict(getattr(quote, 'field_provenance', None) or {})
+                        quote.field_provenance['change_60d'] = {
+                            'source':'computed', 'history_source':history_source,
+                            'formula':'(current_quote/close_60_trading_sessions_ago-1)*100',
+                            'baseline_date':str(baseline['date']), 'baseline_close':close,
+                            'quote_date':quote.quote_date,
+                            'note':'Uses this daily-history source adjustment basis; current quote may be intraday.',
+                        }
+        except Exception as exc:
+            logger.warning('HK 60-session change unavailable: %s', type(exc).__name__)
+
     return {
         "code": quote.code,
         "name": quote.name,
@@ -305,6 +331,15 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "total_mv": quote.total_mv,
         "circ_mv": quote.circ_mv,
         "change_60d": quote.change_60d,
+        "quote_date": getattr(quote, 'quote_date', None),
+        "provider_timestamp": getattr(quote, 'provider_timestamp', None),
+        "fetched_at": getattr(quote, 'fetched_at', None),
+        "currency": getattr(quote, 'currency', None),
+        "is_stale": getattr(quote, 'is_stale', None),
+        "stale_seconds": getattr(quote, 'stale_seconds', None),
+        "data_quality": getattr(quote, 'data_quality', None),
+        "field_provenance": getattr(quote, 'field_provenance', None),
+        "missing_field_notes": {"pe_ratio": "Provider PE field is unavailable; different PE bases are not substituted."} if quote.pe_ratio is None else {},
         "source": quote.source.value if hasattr(quote.source, 'value') else str(quote.source),
     }
 

@@ -153,7 +153,7 @@ def _target(text: str, operation, mentions) -> tuple[Optional[ObjectMention], bo
     if not targets:
         return None, False
     first = targets[0].start
-    if not re.fullmatch(r"\s*(?:一下子|一下|下)?\s*[:：（）]*(?:(?:股票|指数|标的)\s*)?", text[start:first]):
+    if not re.fullmatch(r"\s*(?:一下子|一下|下)?\s*[:：（）]*(?:(?:港股|A股|美股|股票|指数|标的)\s*)?", text[start:first]):
         return None, False
     identities = {item.identity for item in targets}
     if None in identities or len(identities) != 1 or re.search(r"或者|或|还是", text[start:end]):

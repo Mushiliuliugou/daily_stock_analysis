@@ -35,6 +35,7 @@ from typing import Optional, Dict, Any, List, Tuple
 
 import pandas as pd
 import requests
+import re
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -47,6 +48,7 @@ from src.patches.eastmoney_patch import eastmoney_patch
 from src.config import get_config
 from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS, is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code
+from .board_rankings import BOARD_MOVERS_SAMPLE_SOURCE, is_broad_hotspot_board
 from .realtime_types import (
     UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
@@ -65,6 +67,7 @@ SINA_REALTIME_ENDPOINT = "hq.sinajs.cn/list"
 TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
 _AKSHARE_HISTORY_CALL_TIMEOUT = 30.0
 _AKSHARE_MARKET_STATS_CALL_TIMEOUT = 30.0
+_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT = 8.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
@@ -341,6 +344,7 @@ def _akshare_call_with_timeout(
     *args,
     timeout: Optional[float] = None,
     call_name: str = "akshare",
+    enable_eastmoney_patch: bool = False,
     **kwargs,
 ):
     """Run an akshare call with a bounded wait time."""
@@ -351,7 +355,7 @@ def _akshare_call_with_timeout(
     parent_conn, child_conn = ctx.Pipe(duplex=False)
     process = ctx.Process(
         target=_akshare_timeout_worker,
-        args=(child_conn, func, args, kwargs),
+        args=(child_conn, func, args, kwargs, enable_eastmoney_patch),
         name=f"akshare-{call_name}",
         daemon=True,
     )
@@ -378,8 +382,10 @@ def _akshare_call_with_timeout(
     raise value
 
 
-def _akshare_timeout_worker(conn, func, args, kwargs) -> None:
+def _akshare_timeout_worker(conn, func, args, kwargs, enable_eastmoney_patch: bool) -> None:
     try:
+        if enable_eastmoney_patch:
+            eastmoney_patch()
         conn.send((True, func(*args, **kwargs)))
     except BaseException as exc:
         try:
@@ -432,7 +438,8 @@ class AkshareFetcher(BaseFetcher):
         self._history_call_timeout = _AKSHARE_HISTORY_CALL_TIMEOUT
         self._market_stats_call_timeout = _AKSHARE_MARKET_STATS_CALL_TIMEOUT
         # 东财补丁开启才执行打补丁操作
-        if get_config().enable_eastmoney_patch:
+        self._enable_eastmoney_patch = get_config().enable_eastmoney_patch
+        if self._enable_eastmoney_patch:
             eastmoney_patch()
     
     def _set_random_user_agent(self) -> None:
@@ -972,13 +979,18 @@ class AkshareFetcher(BaseFetcher):
             api_start = _time.time()
             
             # 调用 akshare 获取港股日线数据
-            df = ak.stock_hk_hist(
-                symbol=code,
-                period="daily",
-                start_date=start_date.replace('-', ''),
-                end_date=end_date.replace('-', ''),
-                adjust="qfq"  # 前复权
-            )
+            try:
+                df = ak.stock_hk_hist(
+                    symbol=code, period="daily", start_date=start_date.replace('-', ''),
+                    end_date=end_date.replace('-', ''), adjust="qfq",
+                )
+            except Exception as exc:
+                logger.warning("HK daily standard transport failed; trying bounded browser TLS: %s", type(exc).__name__)
+                from data_provider.eastmoney_transport import call_eastmoney_adapter
+                df = call_eastmoney_adapter(
+                    ak.stock_hk_hist, symbol=code, period="daily", start_date=start_date.replace('-', ''),
+                    end_date=end_date.replace('-', ''), adjust="qfq",
+                )
             
             api_elapsed = _time.time() - api_start
             
@@ -1223,6 +1235,8 @@ class AkshareFetcher(BaseFetcher):
                 name=str(row.get('名称', '')),
                 source=RealtimeSource.AKSHARE_EM,
                 price=safe_float(row.get('最新价')),
+                pre_close=safe_float(row.get('昨收')),
+                market='hk', currency='HKD',
                 change_pct=safe_float(row.get('涨跌幅')),
                 change_amount=safe_float(row.get('涨跌额')),
                 volume=safe_int(row.get('成交量')),
@@ -1517,6 +1531,8 @@ class AkshareFetcher(BaseFetcher):
                 code=stock_code,
                 name=fields[1] if len(fields) > 1 else "",
                 source=RealtimeSource.TENCENT,
+                quote_date=(datetime.strptime(fields[30], "%Y%m%d%H%M%S").date().isoformat()
+                            if len(fields) > 30 and re.fullmatch(r"\d{14}", fields[30]) else None),
                 price=safe_float(fields[3]),
                 change_pct=safe_float(fields[32]),
                 change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
@@ -1637,7 +1653,7 @@ class AkshareFetcher(BaseFetcher):
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
                 name=str(row.get('名称', '')),
-                source=RealtimeSource.AKSHARE_EM,
+                source=RealtimeSource.AKSHARE_SINA,
                 price=safe_float(row.get('最新价')),
                 change_pct=safe_float(row.get('涨跌幅')),
                 change_amount=safe_float(row.get('涨跌额')),
@@ -1666,46 +1682,6 @@ class AkshareFetcher(BaseFetcher):
             circuit_breaker.record_failure(source_key, str(e))
             return None
     
-    def _get_hk_single_quote(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:
-        """Fetch a single HK quote with explicit decimal prices and share volume."""
-        from datetime import timezone
-
-        code = stock_code.lower().removeprefix('hk').removesuffix('.hk').zfill(5)
-        for attempt in range(2):
-            try:
-                response = requests.get(
-                    f"https://push2.eastmoney.com/api/qt/stock/get?secid=116.{code}"
-                    "&fltt=2&fields=f43,f44,f45,f46,f47,f48,f50,f57,f58,f60,f86,f116,f117,f168,f169,f170",
-                    headers={"User-Agent": random.choice(USER_AGENTS)}, timeout=10,
-                )
-                response.raise_for_status()
-                data = response.json().get('data') or {}
-                price = safe_float(data.get('f43'))
-                if str(data.get('f57', '')).zfill(5) != code or price is None or price <= 0:
-                    raise ValueError("empty or mismatched HK quote")
-                timestamp = safe_float(data.get('f86'))
-                quote = UnifiedRealtimeQuote(
-                    code=stock_code, name=str(data.get('f58') or ''),
-                    source=RealtimeSource.AKSHARE_EM, price=price,
-                    volume=safe_int(data.get('f47')), amount=safe_float(data.get('f48')),
-                    volume_ratio=safe_float(data.get('f50')),
-                    turnover_rate=safe_float(data.get('f168')),
-                    change_pct=safe_float(data.get('f170')),
-                    change_amount=safe_float(data.get('f169')),
-                    open_price=safe_float(data.get('f46')), high=safe_float(data.get('f44')),
-                    low=safe_float(data.get('f45')), pre_close=safe_float(data.get('f60')),
-                    total_mv=safe_float(data.get('f116')), circ_mv=safe_float(data.get('f117')),
-                    provider_timestamp=datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None,
-                )
-                logger.info("[HK single quote] %s price=%s volume_ratio=%s turnover_rate=%s timestamp=%s",
-                            stock_code, price, quote.volume_ratio, quote.turnover_rate, quote.provider_timestamp)
-                return quote
-            except (requests.RequestException, ValueError, TypeError, OverflowError, OSError) as exc:
-                logger.warning("[HK single quote] %s attempt=%s failed: %s", stock_code, attempt + 1, exc)
-                if attempt == 0:
-                    time.sleep(1)
-        return None
-
     def _get_hk_realtime_quote(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:
         """
         获取港股实时行情数据
@@ -1720,9 +1696,11 @@ class AkshareFetcher(BaseFetcher):
         Returns:
             UnifiedRealtimeQuote 对象，获取失败返回 None
         """
-        single_quote = self._get_hk_single_quote(stock_code)
-        if single_quote is not None:
-            return single_quote
+        try:
+            from data_provider.hk_quote import fetch_hk_quote
+            return fetch_hk_quote(stock_code)
+        except Exception as exc:
+            logger.warning("HK single-security quote unavailable: %s", type(exc).__name__)
         import akshare as ak
         circuit_breaker = get_realtime_circuit_breaker()
         em_key = "akshare_hk_em"
@@ -1752,6 +1730,11 @@ class AkshareFetcher(BaseFetcher):
                 name=str(row.get('名称', '')),
                 source=RealtimeSource.AKSHARE_EM,
                 price=safe_float(row.get('最新价')),
+                open_price=safe_float(row.get('今开')),
+                high=safe_float(row.get('最高')),
+                low=safe_float(row.get('最低')),
+                pre_close=safe_float(row.get('昨收')),
+                market='hk', currency='HKD',
                 change_pct=safe_float(row.get('涨跌幅')),
                 change_amount=safe_float(row.get('涨跌额')),
                 volume=safe_int(row.get('成交量')),
@@ -1759,7 +1742,7 @@ class AkshareFetcher(BaseFetcher):
                 volume_ratio=safe_float(row.get('量比')),
                 turnover_rate=safe_float(row.get('换手率')),
                 amplitude=safe_float(row.get('振幅')),
-                pe_ratio=safe_float(row.get('市盈率')),
+                pe_ratio=safe_float(row.get('市盈率-动态', row.get('市盈率'))),
                 pb_ratio=safe_float(row.get('市净率')),
                 total_mv=safe_float(row.get('总市值')),
                 circ_mv=safe_float(row.get('流通市值')),
@@ -1956,7 +1939,12 @@ class AkshareFetcher(BaseFetcher):
             import time as _time
             api_start = _time.time()
             
-            df = ak.stock_cyq_em(symbol=stock_code)
+            try:
+                df = ak.stock_cyq_em(symbol=stock_code)
+            except Exception as exc:
+                logger.warning("Chip standard transport failed; trying bounded browser TLS: %s", type(exc).__name__)
+                from data_provider.eastmoney_transport import call_eastmoney_adapter
+                df = call_eastmoney_adapter(ak.stock_cyq_em, symbol=stock_code)
             
             api_elapsed = _time.time() - api_start
             
@@ -2343,42 +2331,56 @@ class AkshareFetcher(BaseFetcher):
             logger.error(f"[Akshare] Sina sector rankings also failed: {e}")
             return None
 
-    def get_concept_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
-        """获取概念/题材涨跌榜。"""
+    def get_concept_rankings(self, n: int = 5, *, specific_themes: bool = False) -> Optional[Tuple[List[Dict], List[Dict]]]:
+        """Get the official concept quote rankings."""
         import akshare as ak
 
+        return self._get_board_quote_rankings(ak.stock_board_concept_name_em, n, specific_themes=specific_themes)
+
+    def get_board_movers_sample_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
+        """Rank the board-movers sample used by the screening hotspot view."""
+        import akshare as ak
+
+        return self._get_board_quote_rankings(ak.stock_board_change_em, n, specific_themes=True, sampled=True)
+
+    def _get_board_quote_rankings(
+        self, method, n: int, *, specific_themes: bool, sampled: bool = False,
+    ) -> Optional[Tuple[List[Dict], List[Dict]]]:
         try:
             self._set_random_user_agent()
             self._enforce_rate_limit()
-
-            logger.info("[API Call] ak.stock_board_concept_name_em() fetching concept rankings...")
-            df = ak.stock_board_concept_name_em()
-            if df is None or df.empty:
-                return None
-
-            change_col = '涨跌幅'
-            name_col = '板块名称'
-            if change_col not in df.columns or name_col not in df.columns:
-                return None
-
-            df = df.copy()
-            df[change_col] = pd.to_numeric(df[change_col], errors='coerce')
-            df = df.dropna(subset=[change_col])
-            top = df.nlargest(n, change_col)
-            bottom = df.nsmallest(n, change_col)
-            return (
-                [
-                    {'name': str(row[name_col]), 'change_pct': float(row[change_col])}
-                    for _, row in top.iterrows()
-                ],
-                [
-                    {'name': str(row[name_col]), 'change_pct': float(row[change_col])}
-                    for _, row in bottom.iterrows()
-                ],
-            )
-        except Exception as e:
-            logger.warning(f"[Akshare] Failed to fetch concept rankings: {e}")
+            if multiprocessing.current_process().daemon:
+                # Screening already runs the provider chain in a killable worker.
+                frame = method()
+            else:
+                frame = _akshare_call_with_timeout(
+                    method, timeout=_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT, call_name=method.__name__,
+                    enable_eastmoney_patch=self._enable_eastmoney_patch,
+                )
+        except Exception as exc:
+            logger.warning("[Akshare] Failed to fetch board rankings method=%s: %s", method.__name__, exc)
             return None
+
+        if not isinstance(frame, pd.DataFrame) or not {"板块名称", "涨跌幅"}.issubset(frame.columns):
+            return None
+        names = frame["板块名称"].fillna("").astype(str).str.strip()
+        changes = pd.to_numeric(frame["涨跌幅"], errors="coerce")
+        rows = pd.DataFrame({"name": names, "change_pct": changes})
+        rows = rows[names.ne("") & changes.abs().lt(float("inf"))].drop_duplicates(subset="name")
+        if rows.empty:
+            return None
+        if sampled:
+            rows = rows.assign(source=BOARD_MOVERS_SAMPLE_SOURCE)
+        if specific_themes:
+            rows = rows[~rows["name"].map(is_broad_hotspot_board)]
+            leading = rows[rows["change_pct"] > 0]
+            lagging = rows[rows["change_pct"] < 0]
+        else:
+            leading = lagging = rows
+        return (
+            leading.nlargest(n, "change_pct").to_dict("records"),
+            lagging.nsmallest(n, "change_pct").to_dict("records"),
+        )
 
     def get_hot_stocks(self, n: int = 10) -> Optional[List[Dict[str, Any]]]:
         """获取人气股榜，按免配置热榜数据源降级。"""

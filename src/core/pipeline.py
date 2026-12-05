@@ -13,6 +13,8 @@ A股自选股智能分析系统 - 核心分析流水线
 
 import logging
 import inspect
+import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -55,6 +57,7 @@ from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY, render_market_phase_summary
 from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
+from src.agent.agents.base_agent import coerce_finite_float
 from src.agent.final_explanation import (
     PipelineActionAdjustment,
     build_pipeline_final_explanation,
@@ -585,6 +588,11 @@ class StockAnalysisPipeline:
             )
 
             # 断点续传检查：如果最新可复用交易日的数据已存在，则跳过
+            if get_market_for_stock(code) == "au":
+                # Never reuse legacy ASX bars fetched under a China/US identity.
+                cached_rows = self.db.get_latest_data(code, days=60)
+                if any(getattr(row, "data_source", None) != "YfinanceFetcher" for row in cached_rows):
+                    force_refresh = True
             if not force_refresh and self.db.has_today_data(code, target_date):
                 logger.info(
                     f"{stock_name}({code}) {target_date} data already exists, skipping fetch (resume)"
@@ -741,6 +749,20 @@ class StockAnalysisPipeline:
                     f"falling back to historical closing price: {e}"
                 )
 
+            # One dated baseline is shared by fundamentals, trends, Agent and LLM output.
+            from src.services.quote_admission import select_analysis_quote
+            baseline_context = self.db.get_analysis_context(code)
+            realtime_quote, quote_selection = select_analysis_quote(
+                code, realtime_quote, baseline_context, market_phase_context_dict,
+            )
+            if quote_selection:
+                rejected = quote_selection.get("rejected_quote")
+                if rejected:
+                    logger.info("Quote excluded from analysis baseline: %s", rejected)
+                market_phase_context_dict["quote_selection"] = {
+                    key: value for key, value in quote_selection.items() if key != "rejected_quote"
+                }
+
             # 如果还是没有名称，使用代码作为名称
             log_stock_name = stock_name or code
             if not stock_name:
@@ -755,7 +777,14 @@ class StockAnalysisPipeline:
                 logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
-                    chip_data = self.fetcher_manager.get_chip_distribution(code)
+                    if self.config.enable_chip_distribution and market_phase_context_dict.get("market") == "cn":
+                        from src.services.chip_recovery import fetch_chip_with_recovery
+                        chip_data = fetch_chip_with_recovery(
+                            self.fetcher_manager.get_chip_distribution, code,
+                            market_phase_context_dict.get("effective_daily_bar_date"), self.config.database_path,
+                        )
+                    else:
+                        chip_data = self.fetcher_manager.get_chip_distribution(code)
                     if chip_data:
                         logger.info(
                             f"{log_stock_name}({code}) chip distribution: profit_ratio={chip_data.profit_ratio:.1%}, "
@@ -960,23 +989,6 @@ class StockAnalysisPipeline:
             else:
                 logger.info(f"{log_stock_name}({code}) search service unavailable, skipping intelligence search")
 
-            # Public disclosures remain available even without a paid search key.
-            company_disclosures = None
-            if not is_index:
-                from src.services.company_disclosures import collect_company_disclosures
-                company_disclosures = collect_company_disclosures(code, stock_name)
-                if company_disclosures.get('evidence'):
-                    news_result_count = (news_result_count or 0) + len(company_disclosures['evidence'])
-                latest_period = company_disclosures.get('latest_period_seen')
-                if latest_period and isinstance(fundamental_context, dict):
-                    from copy import deepcopy
-                    fundamental_context = deepcopy(fundamental_context)
-                    report = ((fundamental_context.get('earnings') or {}).get('data') or {}).get('financial_report') or {}
-                    if report.get('report_date') and latest_period > str(report['report_date'])[:10]:
-                        report['newer_period_seen'] = latest_period
-                        report['verification_status'] = 'outdated_structured_report'
-
-
             # Step 4.5: Social sentiment intelligence (US stocks only)
             social_evidence_context: Optional[str] = None
             if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
@@ -1038,10 +1050,6 @@ class StockAnalysisPipeline:
                 portfolio_context=portfolio_context,
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
-            enhanced_context["company_disclosures"] = company_disclosures
-            enhanced_context["news_search_available"] = bool(
-                self.search_service is not None and self.search_service.is_available
-            )
             self._attach_daily_market_context(
                 enhanced_context,
                 daily_market_context,
@@ -1211,6 +1219,8 @@ class StockAnalysisPipeline:
                 if trend_result is not None:
                     sniper_context = {**enhanced_context, "trend_result": self._safe_to_dict(trend_result)}
                 validate_sniper_price_sanity(result, sniper_context)
+                from src.services.quote_admission import apply_quote_safety_guard
+                apply_quote_safety_guard(result, market_phase_context_dict)
 
             if result:
                 self._append_daily_data_source(result, context, analysis_target)
@@ -1331,9 +1341,10 @@ class StockAnalysisPipeline:
             quote_source_name = str(quote_source_name) if quote_source_name is not None else None
             enhanced['realtime'] = {
                 'name': getattr(realtime_quote, 'name', ''),
+                'currency': getattr(realtime_quote, 'currency', None),
+                'quote_type': getattr(realtime_quote, 'quote_type', None),
                 'price': getattr(realtime_quote, 'price', None),
                 'change_pct': getattr(realtime_quote, 'change_pct', None),
-                'pre_close': getattr(realtime_quote, 'pre_close', None),
                 'volume_ratio': volume_ratio,
                 'volume_ratio_desc': self._describe_volume_ratio(volume_ratio) if volume_ratio else '无数据',
                 'turnover_rate': getattr(realtime_quote, 'turnover_rate', None),
@@ -1345,6 +1356,8 @@ class StockAnalysisPipeline:
                 'source': quote_source_name,
                 'fetched_at': getattr(realtime_quote, 'fetched_at', None),
                 'provider_timestamp': getattr(realtime_quote, 'provider_timestamp', None),
+                'quote_date': getattr(realtime_quote, 'quote_date', None),
+                'data_quality': getattr(realtime_quote, 'data_quality', None),
                 'is_stale': getattr(realtime_quote, 'is_stale', None),
                 'stale_seconds': getattr(realtime_quote, 'stale_seconds', None),
                 'fallback_from': getattr(realtime_quote, 'fallback_from', None),
@@ -1371,17 +1384,31 @@ class StockAnalysisPipeline:
                 'trend_strength': trend_result.trend_strength,
                 'bias_ma5': trend_result.bias_ma5,
                 'bias_ma10': trend_result.bias_ma10,
+                'ma60': trend_result.ma60,
                 'volume_status': trend_result.volume_status.value,
+                'volume_ratio_5d': trend_result.volume_ratio_5d,
                 'volume_trend': trend_result.volume_trend,
+                'rsi_6': trend_result.rsi_6,
+                'rsi_12': trend_result.rsi_12,
+                'rsi_24': trend_result.rsi_24,
+                'rsi_status': trend_result.rsi_status.value,
                 'buy_signal': trend_result.buy_signal.value,
                 'signal_score': trend_result.signal_score,
                 'signal_reasons': trend_result.signal_reasons,
                 'risk_factors': trend_result.risk_factors,
             }
+            if getattr(trend_result, 'quant_factors', None):
+                enhanced['trend_analysis']['quant_factors'] = trend_result.quant_factors
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
-        if realtime_quote and trend_result and trend_result.ma5 > 0:
+        if (
+            realtime_quote and trend_result and trend_result.ma5 > 0
+            and getattr(getattr(realtime_quote, 'source', None), 'value', None) != 'daily_bar'
+            and (not isinstance(market_phase_context, dict) or not market_phase_context.get('phase') or market_phase_context.get('phase') in (
+                'intraday', 'lunch_break', 'closing_auction',
+            ))
+        ):
             price = getattr(realtime_quote, 'price', None)
             if price is not None and price > 0:
                 yesterday_close = None
@@ -1415,8 +1442,6 @@ class StockAnalysisPipeline:
                 source = getattr(realtime_quote, 'source', None)
                 source_name = getattr(source, 'value', source)
                 source_name = str(source_name) if source_name is not None else 'unknown'
-                # Missing session OHLC must stay missing: a last price or
-                # previous close cannot establish an open or a session range.
                 open_p = getattr(realtime_quote, 'open_price', None)
                 high_p = getattr(realtime_quote, 'high', None)
                 low_p = getattr(realtime_quote, 'low', None)
@@ -1502,9 +1527,14 @@ class StockAnalysisPipeline:
                             pass
 
         # ETF/index flag for analyzer prompt (Fixes #274)
-        enhanced['is_index_etf'] = SearchService.is_index_or_etf(
-            context.get('code', ''), enhanced.get('stock_name', stock_name)
-        )
+        if get_market_for_stock(context.get('code', '')) == 'au':
+            # ASX identity comes from provider metadata, not name/ticker guesses.
+            quote_type = str(getattr(realtime_quote, 'quote_type', '') or '').upper()
+            enhanced['is_index_etf'] = quote_type in {'ETF', 'INDEX'}
+        else:
+            enhanced['is_index_etf'] = SearchService.is_index_or_etf(
+                context.get('code', ''), enhanced.get('stock_name', stock_name)
+            )
 
         # P0: append unified fundamental block; keep as additional context only
         enhanced["fundamental_context"] = (
@@ -2139,6 +2169,8 @@ class StockAnalysisPipeline:
                         )
                     )
                 validate_sniper_price_sanity(result, initial_context)
+                from src.services.quote_admission import apply_quote_safety_guard
+                apply_quote_safety_guard(result, market_phase_context)
 
             if result:
                 self._append_daily_data_source(
@@ -2309,7 +2341,7 @@ class StockAnalysisPipeline:
             market = "cn"
         else:
             market = get_market_for_stock(normalize_stock_code(code))
-        if market not in {"jp", "kr", "tw"}:
+        if market not in {"jp", "kr", "tw", "au"}:
             return context
 
         try:
@@ -2572,13 +2604,18 @@ class StockAnalysisPipeline:
                 "sentiment_score",
                 scalar=True,
             )
-            if self._is_agent_field_missing(raw_score, scalar=True):
+            parsed_score = (
+                None
+                if self._is_agent_field_missing(raw_score, scalar=True)
+                else self._parse_sentiment_score(raw_score)
+            )
+            if parsed_score is None:
                 fallback_score = self._trend_score_fallback(trend_result)
                 if fallback_score is not None:
                     result.sentiment_score = fallback_score
                     self._mark_trend_fallback_source(result)
             else:
-                result.sentiment_score = self._safe_int(raw_score, 50)
+                result.sentiment_score = parsed_score
 
             raw_trend = self._agent_dashboard_value(
                 dash,
@@ -2787,11 +2824,23 @@ class StockAnalysisPipeline:
     def _is_agent_placeholder_text(text: str) -> bool:
         if not text:
             return True
-        return text.lower() in {"n/a", "na", "none", "null", "unknown", "tbd"} or text in {
+        return text.lower() in {
+            "n/a",
+            "na",
+            "none",
+            "null",
+            "unknown",
+            "tbd",
+            "data unavailable",
+        } or text in {
             "未知",
             "待补充",
             "数据缺失",
             "无",
+            "미정",
+            "알 수 없음",
+            "데이터 없음",
+            "없음",
         }
 
     @staticmethod
@@ -2806,7 +2855,7 @@ class StockAnalysisPipeline:
             if not allow_dict or not value:
                 return True
             return not StockAnalysisPipeline._extract_advice_text_from_dict(value)
-        if value is None:
+        if value is None or (scalar and isinstance(value, bool)):
             return True
         if expect_text and scalar:
             if not isinstance(value, str):
@@ -2954,7 +3003,7 @@ class StockAnalysisPipeline:
         ):
             current = dashboard.get(key)
             if key == "sentiment_score":
-                if self._is_agent_field_missing(current, scalar=True):
+                if self._is_agent_field_missing(current, scalar=True) or self._parse_sentiment_score(current) is None:
                     dashboard[key] = getattr(result, key)
             elif self._is_agent_field_missing(current, scalar=True, expect_text=True):
                 dashboard[key] = getattr(result, key)
@@ -2963,6 +3012,8 @@ class StockAnalysisPipeline:
         if not isinstance(core, dict):
             core = {}
             dashboard["core_conclusion"] = core
+        if "position_advice" in core and not isinstance(core.get("position_advice"), dict):
+            core["position_advice"] = {}
         if self._is_agent_field_missing(core.get("one_sentence"), scalar=True):
             core["one_sentence"] = result.analysis_summary or self._summary_fallback_from_result(
                 result,
@@ -2986,6 +3037,20 @@ class StockAnalysisPipeline:
             risk_factors = getattr(trend_result, "risk_factors", None) or []
             intelligence["risk_alerts"] = list(risk_factors)
 
+        # Unconditionally sanitize malformed battle_plan containers for all decision types
+        # (including sell) so downstream history persistence and API response builders
+        # never crash on non-dict battle_plan / sniper_points payloads.
+        if "battle_plan" in dashboard and not isinstance(dashboard.get("battle_plan"), dict):
+            dashboard["battle_plan"] = {}
+        existing_battle = dashboard.get("battle_plan")
+        if isinstance(existing_battle, dict):
+            if "sniper_points" in existing_battle and not isinstance(existing_battle.get("sniper_points"), dict):
+                existing_battle["sniper_points"] = {}
+            if "position_strategy" in existing_battle and not isinstance(existing_battle.get("position_strategy"), dict):
+                existing_battle["position_strategy"] = {}
+            if "action_checklist" in existing_battle and not isinstance(existing_battle.get("action_checklist"), list):
+                existing_battle["action_checklist"] = []
+
         if result.decision_type in ("buy", "hold"):
             battle = dashboard.get("battle_plan")
             if not isinstance(battle, dict):
@@ -2996,10 +3061,42 @@ class StockAnalysisPipeline:
                 sniper_points = {}
                 battle["sniper_points"] = sniper_points
             if self._is_agent_field_missing(sniper_points.get("stop_loss"), scalar=True):
-                sniper_points["stop_loss"] = self._stop_loss_fallback_from_trend(
+                fallback_stop_loss = self._stop_loss_fallback_from_trend(
                     trend_result,
                     report_language,
                 )
+                sniper_points["stop_loss"] = fallback_stop_loss
+                if not self._is_agent_field_missing(fallback_stop_loss, scalar=True):
+                    position_strategy = battle.get("position_strategy")
+                    if isinstance(position_strategy, dict):
+                        risk_ctrl = position_strategy.get("risk_control")
+                        if isinstance(risk_ctrl, str):
+                            updated_risk_ctrl = self._replace_placeholder_stop_loss_risk_control(
+                                risk_ctrl,
+                                fallback_stop_loss,
+                            )
+                            if updated_risk_ctrl is not None:
+                                position_strategy["risk_control"] = updated_risk_ctrl
+
+    @staticmethod
+    def _replace_placeholder_stop_loss_risk_control(
+        risk_ctrl: str,
+        stop_loss: Any,
+    ) -> Optional[str]:
+        """Update orchestrator-generated placeholder risk_control text when stop_loss backfills."""
+        stripped = risk_ctrl.strip()
+        prefix_placeholder_pairs = (
+            ("止损参考：", "待补充"),
+            ("止损参考 ", "待补充"),
+            ("Stop-loss reference: ", "TBD"),
+            ("Stop-loss reference ", "TBD"),
+            ("손절 참고: ", "미정"),
+            ("손절 참고 ", "미정"),
+        )
+        for prefix, placeholder in prefix_placeholder_pairs:
+            if stripped == f"{prefix}{placeholder}":
+                return f"{prefix}{stop_loss}"
+        return None
 
     @staticmethod
     def _stop_loss_fallback_from_trend(
@@ -3074,21 +3171,72 @@ class StockAnalysisPipeline:
             return True
         return False
 
+    _SQLITE_INT64_MIN = -(1 << 63)
+    _SQLITE_INT64_MAX = (1 << 63) - 1
+    _SAFE_INT_STR_RE = re.compile(
+        r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:分|%|点|점|pts?|points?|/100)?\s*$",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _parse_safe_int(value: Any) -> Optional[int]:
+        """Parse finite int/numeric-with-unit values within SQLite int64 bounds."""
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return (
+                value
+                if StockAnalysisPipeline._SQLITE_INT64_MIN <= value <= StockAnalysisPipeline._SQLITE_INT64_MAX
+                else None
+            )
+        if isinstance(value, float):
+            if not math.isfinite(value) or abs(value) > 1e19:
+                return None
+            parsed = int(value)
+            return (
+                parsed
+                if StockAnalysisPipeline._SQLITE_INT64_MIN <= parsed <= StockAnalysisPipeline._SQLITE_INT64_MAX
+                else None
+            )
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                num = float(text)
+            except OverflowError:
+                return None
+            except ValueError:
+                match = StockAnalysisPipeline._SAFE_INT_STR_RE.match(text)
+                if not match:
+                    return None
+                try:
+                    num = float(match.group(1))
+                except (OverflowError, ValueError):
+                    return None
+            if not math.isfinite(num) or abs(num) > 1e19:
+                return None
+            parsed = int(num)
+            return (
+                parsed
+                if StockAnalysisPipeline._SQLITE_INT64_MIN <= parsed <= StockAnalysisPipeline._SQLITE_INT64_MAX
+                else None
+            )
+        return None
+
+    @staticmethod
+    def _parse_sentiment_score(value: Any) -> Optional[int]:
+        """Parse a valid report sentiment score within the 0-100 schema range."""
+        parsed = StockAnalysisPipeline._parse_safe_int(value)
+        if parsed is None or not (0 <= parsed <= 100):
+            return None
+        return parsed
+
     @staticmethod
     def _safe_int(value: Any, default: int = 50) -> int:
         """安全地将值转换为整数。"""
-        if value is None:
-            return default
-        if isinstance(value, int):
-            return value
-        if isinstance(value, float):
-            return int(value)
-        if isinstance(value, str):
-            import re
-            match = re.search(r'-?\d+', value)
-            if match:
-                return int(match.group())
-        return default
+        parsed = StockAnalysisPipeline._parse_safe_int(value)
+        return default if parsed is None else parsed
     
     def _describe_volume_ratio(self, volume_ratio: float) -> str:
         """
@@ -3460,6 +3608,25 @@ class StockAnalysisPipeline:
                 logger.warning("Failed to write back notification diagnostic snapshot (fail-open): %s", exc)
 
     def _load_persisted_intelligence_context(
+        self, *, code: str, stock_name: str, market: str, limit: int = 6,
+    ) -> Optional[str]:
+        """Combine configured local reports and persisted feeds for both analysis paths."""
+        from src.services.local_intelligence import load_local_intelligence
+
+        directory = getattr(self.config, "local_intelligence_dir", "")
+        local_context = None
+        if isinstance(directory, str) and directory.strip():
+            local_context = load_local_intelligence(
+                directory, code, stock_name,
+                days=self.config.get_effective_news_window_days(),
+                today=get_market_now(market).date(),
+            ).context()
+        contexts = [local_context, self._load_feed_intelligence_context(
+            code=code, stock_name=stock_name, market=market, limit=limit,
+        )]
+        return "\n\n".join(item for item in contexts if item) or None
+
+    def _load_feed_intelligence_context(
         self,
         *,
         code: str,
@@ -3546,6 +3713,7 @@ class StockAnalysisPipeline:
             metadata={
                 "query_id": query_id,
                 "trigger_source": self.query_source,
+                **({"chip_not_supported": True} if market != "cn" else {}),
             },
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
@@ -3596,6 +3764,7 @@ class StockAnalysisPipeline:
             metadata={
                 "query_id": query_id,
                 "trigger_source": self.query_source,
+                **({"chip_not_supported": True} if market != "cn" else {}),
             },
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
@@ -3836,10 +4005,19 @@ class StockAnalysisPipeline:
             
             if not success:
                 logger.warning(f"[{code}] Data fetch failed: {error}")
+                # ASX is fail-closed: no invented neutral rating after data failure.
+                if get_market_for_stock(code) == "au":
+                    return None
                 # 即使获取失败，也尝试用已有数据分析
             else:
                 self._emit_progress(16, f"{code}：行情数据准备完成")
             
+            if get_market_for_stock(code) == "au":
+                cached_rows = self.db.get_latest_data(code, days=60)
+                if not cached_rows or any(getattr(row, "data_source", None) != "YfinanceFetcher" for row in cached_rows):
+                    logger.error("[%s] ASX history missing or contains untrusted legacy providers; refusing analysis", code)
+                    return None
+
             # Step 2: AI 分析
             if skip_analysis:
                 logger.info(f"[{code}] Skipping AI analysis (dry-run mode)")
@@ -4771,6 +4949,17 @@ class StockAnalysisPipeline:
                         channel_success, channel_error = _send_channel_safely(
                             channel.value,
                             lambda: self.notifier.send_to_astrbot(report),
+                        )
+                        non_wechat_success = channel_success or non_wechat_success
+                        _record_channel_result(
+                            channel.value,
+                            channel_success,
+                            channel_error,
+                        )
+                    elif channel == NotificationChannel.WECOM_AIBOT:
+                        channel_success, channel_error = _send_channel_safely(
+                            channel.value,
+                            lambda: self.notifier.send_to_wecom_aibot_chat(report),
                         )
                         non_wechat_success = channel_success or non_wechat_success
                         _record_channel_result(
