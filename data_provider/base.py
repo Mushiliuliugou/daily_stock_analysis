@@ -4689,7 +4689,7 @@ class DataFetcherManager:
         }
         valuation_status = self._infer_block_status(
             valuation_payload,
-            "not_supported",
+            "partial",
         )
         if valuation_status == "partial" and valuation_err and not self._has_meaningful_payload(valuation_payload):
             valuation_status = "failed"
