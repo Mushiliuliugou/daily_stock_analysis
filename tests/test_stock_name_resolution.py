@@ -74,13 +74,14 @@ class TestDataFetcherManagerStockNameRouting:
         manager.get_realtime_quote.assert_not_called()
         remote_fetcher.get_stock_name.assert_not_called()
 
-    def test_unindexed_hk_skips_cn_fetchers_and_uses_yfinance(self) -> None:
+    def test_unindexed_hk_skips_cn_only_sources_and_falls_back_after_tencent(self) -> None:
         baostock = MagicMock()
         baostock.name = "BaostockFetcher"
         pytdx = MagicMock()
         pytdx.name = "PytdxFetcher"
         tencent = MagicMock()
         tencent.name = "TencentFetcher"
+        tencent.get_stock_name.return_value = None
         yf_fetcher = MagicMock()
         yf_fetcher.name = "YfinanceFetcher"
         yf_fetcher.get_stock_name.return_value = "Harbour BioMed"
@@ -90,7 +91,7 @@ class TestDataFetcherManagerStockNameRouting:
             name = manager.get_stock_name("HK02142", allow_realtime=False)
 
         assert name == "Harbour BioMed"
-        tencent.get_stock_name.assert_not_called()
+        tencent.get_stock_name.assert_called_once_with("HK02142")
         pytdx.get_stock_name.assert_not_called()
         baostock.get_stock_name.assert_not_called()
         yf_fetcher.get_stock_name.assert_called_once_with("HK02142")
